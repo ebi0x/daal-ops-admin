@@ -45,3 +45,5 @@ node_modules/
 *.log
 *.dump
 *.key
+
+backup-*/
