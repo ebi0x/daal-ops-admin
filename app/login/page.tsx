@@ -1,6 +1,7 @@
-﻿
 "use client";
 
+
+import { DaalLoader } from "@/components/daal-loader";
 import { useState, type FormEvent } from "react";
 import { motion, useReducedMotion } from "motion/react";
 import {
@@ -10,7 +11,6 @@ import {
   UserRound,
   ArrowLeft,
   ShieldCheck,
-  LoaderCircle,
   Fingerprint,
   Activity,
 } from "lucide-react";
@@ -273,7 +273,7 @@ export default function LoginPage() {
               className="flex h-14 w-full items-center justify-center gap-3 rounded-xl bg-gradient-to-l from-emerald-400 to-teal-500 text-sm font-bold text-[#03251b] shadow-[0_8px_30px_#10b98120] transition hover:brightness-110 disabled:opacity-60"
             >
               {loading ? (
-                <LoaderCircle className="animate-spin" size={20} />
+                <DaalLoader kind="login" inline/>
               ) : (
                 <ArrowLeft size={19} />
               )}
@@ -365,4 +365,3 @@ export default function LoginPage() {
     </main>
   );
 }
-
