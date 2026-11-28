@@ -1,3 +1,5 @@
+import { readBoundedJson } from '@/lib/json-security';
+import { readLimitedForm, validAttachment } from '@/lib/upload-security';
 import 'server-only';
 import {db} from '@/lib/db';
 import {NextRequest,NextResponse} from 'next/server';
@@ -27,7 +29,7 @@ export async function paymentGet(req:NextRequest,a:Actor){
  const search=a.side==='admin'?text(req.nextUrl.searchParams.get('q')).slice(0,100):'';const filter=req.nextUrl.searchParams.get('status')||'';const before=req.nextUrl.searchParams.get('before'),payment=req.nextUrl.searchParams.get('payment'),ticket=req.nextUrl.searchParams.get('ticket');if((before&&!uuid(before))||(payment&&!uuid(payment))||(ticket&&!uuid(ticket)))return err('شناسه نامعتبر');
  const r=await db.query(`SELECT p.id,p.customer_id,p.ticket_id,p.title,p.amount::text,p.card_number,p.card_holder,p.bank_name,p.description,CASE WHEN p.status='review' AND p.verification_started_at IS NOT NULL THEN 'verifying' ELSE p.status END AS status,p.service_status,p.note,p.created_at,p.updated_at,c.full_name,c.username,c.customer_code,c.phone,c.email,COALESCE((SELECT json_agg(json_build_object('id',r.id,'created_at',r.created_at,'decision',r.decision,'note',r.note) ORDER BY r.created_at DESC,r.id DESC) FROM daal_payment_receipts r WHERE r.payment_id=p.id),'[]'::json) AS receipts FROM daal_payment_requests p JOIN customers c ON c.id=p.customer_id WHERE ($1::uuid IS NULL OR p.customer_id=$1) AND ($2='' OR (CASE WHEN p.status='review' AND p.verification_started_at IS NOT NULL THEN 'verifying' ELSE p.status END)=$2) AND ($3::uuid IS NULL OR (p.created_at,p.id)<(SELECT created_at,id FROM daal_payment_requests WHERE id=$3)) AND ($4::uuid IS NULL OR p.id=$4) AND ($5='' OR c.full_name ILIKE $6 OR c.username ILIKE $6 OR c.customer_code::text ILIKE $6 OR c.phone ILIKE $6) AND ($7::uuid IS NULL OR p.ticket_id=$7) ORDER BY p.created_at DESC,p.id DESC LIMIT 51`,[owner(a),filter,before,payment,search,'%'+search+'%',ticket]);
  return json({payments:r.rows.slice(0,50),hasMore:r.rows.length>50});
- }catch(e){console.error('Payment read',e);return err('دریافت اطلاعات پرداخت ناموفق بود.',503);}
+ }catch(e){console.error("Payment read", e instanceof Error ? e.name : "Error");return err('دریافت اطلاعات پرداخت ناموفق بود.',503);}
 }
 export async function paymentPost(req:NextRequest,a:Actor){
  if(a.side==='customer'&&!uuid(a.id))return err('ابتدا وارد حساب شوید.',401);
@@ -35,7 +37,9 @@ export async function paymentPost(req:NextRequest,a:Actor){
  if(Number(req.headers.get('content-length')||0)>5500000)return err('حداکثر حجم تصویر ۵ مگابایت است.',413);
  try{
  if(a.side==='admin'){
- const d=await req.json();
+ const daalJson = await readBoundedJson(req);
+if (!daalJson.ok) return daalJson.response;
+const d = daalJson.value;
  if(d.action==='create'){
  const title=text(d.title),amount=digits(text(d.amount)).replace(/[,٬\s]/g,''),description=text(d.description);
  if(!uuid(d.ticketId)||!title||title.length>160||!/^\d{1,13}$/.test(amount)||Number(amount)<1||Number(amount)>1e12||description.length>2000)return err('عنوان خدمت و مبلغ توافق‌شده به تومان را بررسی کنید.');
@@ -69,10 +73,10 @@ export async function paymentPost(req:NextRequest,a:Actor){
  const note=text(d.note);if(note.length>1000||(d.decision==='rejected'&&!note)||(d.decision==='approved'&&d.verified!==true))return err('تطبیق بانکی یا دلیل رد را ثبت کنید.');
  const c=await db.connect();try{await c.query('BEGIN');const p=await c.query(`SELECT status,ticket_id,title,verification_started_at FROM daal_payment_requests WHERE id=$1 FOR UPDATE`,[d.id]);if(p.rows[0]?.status!=='review'||!p.rows[0].verification_started_at){await c.query('ROLLBACK');return err('ابتدا بررسی واریزی را شروع کنید.',409);}const r=await c.query(`UPDATE daal_payment_receipts SET decision=$3,note=$4 WHERE id=$1 AND payment_id=$2 AND decision='review' RETURNING id`,[d.receiptId,d.id,d.decision,note]);if(!r.rowCount){await c.query('ROLLBACK');return err('رسید فعال پیدا نشد.',409);}await c.query(`UPDATE daal_payment_requests SET status=$2,note=$3,reviewed_by=$4,updated_at=now() WHERE id=$1`,[d.id,d.decision,note,a.name||'admin']);await event(c,p.rows[0].ticket_id,d.id,d.decision,d.decision==='approved'?`پرداخت «${p.rows[0].title}» تأیید شد. سپاس از اعتماد شما؛ راه‌اندازی قابل پیگیری است.`:`رسید پرداخت نیاز به اصلاح دارد. دلیل: ${note}`);await c.query('COMMIT');return json({ok:true});}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}
  }
- const f=await req.formData(),id=f.get('id'),file=f.get('image');if(!uuid(id)||!(file instanceof File)||!file.size)return err('تصویر رسید را انتخاب کنید.');if(file.size>5242880)return err('حداکثر حجم تصویر ۵ مگابایت است.',413);
- const bytes=Buffer.from(await file.arrayBuffer()),mime=mimeOf(bytes);if(!mime||mime!==file.type)return err('فقط تصویر معتبر JPG، PNG یا WEBP مجاز است.');
+ const f=await readLimitedForm(req);if(!f)return err('درخواست نامعتبر است.',413);const id=f.get('id'),file=f.get('image');if(!uuid(id)||!(file instanceof File)||!file.size)return err('تصویر رسید را انتخاب کنید.');if(file.size>5242880)return err('حداکثر حجم تصویر ۵ مگابایت است.',413);
+ const bytes=Buffer.from(await file.arrayBuffer()),mime=mimeOf(bytes);if(!mime||mime!==file.type||!validAttachment("receipt."+mime.split("/")[1],bytes))return err('فقط تصویر معتبر JPG، PNG یا WEBP مجاز است.');
  const c=await db.connect();try{await c.query('BEGIN');const p=await c.query(`SELECT status,ticket_id,title FROM daal_payment_requests WHERE id=$1 AND customer_id=$2 FOR UPDATE`,[id,a.id]);if(!p.rowCount){await c.query('ROLLBACK');return err('پرداخت پیدا نشد.',404);}if(!['awaiting_payment','rejected'].includes(p.rows[0].status)){await c.query('ROLLBACK');return err('این پرداخت فعلاً قابل ارسال مجدد نیست.',409);}await c.query(`INSERT INTO daal_payment_receipts(payment_id,mime,image_bytes) VALUES($1,$2,$3)`,[id,mime,bytes]);await c.query(`UPDATE daal_payment_requests SET status='review',note='',verification_started_at=NULL,updated_at=now() WHERE id=$1`,[id]);await event(c,p.rows[0].ticket_id,id,'submitted',`رسید «${p.rows[0].title}» ثبت شد. زمان بررسی: ۳ تا ۶ ساعت در روزهای کاری.`,'customer');await c.query('COMMIT');return json({ok:true},201);}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}
- }catch(e){console.error('Payment write',e);return err('عملیات پرداخت انجام نشد.',503);}
+ }catch(e){console.error("Payment write", e instanceof Error ? e.name : "Error");return err('عملیات پرداخت انجام نشد.',503);}
 }
 
 // DAAL-V73-PATCH
